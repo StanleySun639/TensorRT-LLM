@@ -16,6 +16,8 @@ Tests cover:
 import functools
 import gc
 import os
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import PIL.Image
@@ -122,6 +124,93 @@ def _find_first_quantizable_linear(transformer):
         if isinstance(module, Linear) and "blocks" in name:
             return module, name
     return None, None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("guidance_embeds", [False, True])
+def test_flux_step_invariant_cache(monkeypatch, guidance_embeds):
+    from tensorrt_llm._torch import utils as torch_utils
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import FluxTransformer2DModel
+
+    monkeypatch.setattr(torch_utils, "is_piecewise_running", lambda: True)
+    torch.manual_seed(42)
+    config = DiffusionModelConfig(
+        pretrained_config=SimpleNamespace(
+            num_attention_heads=8,
+            attention_head_dim=64,
+            in_channels=64,
+            out_channels=64,
+            num_layers=1,
+            num_single_layers=1,
+            joint_attention_dim=256,
+            pooled_projection_dim=128,
+            guidance_embeds=guidance_embeds,
+            patch_size=1,
+            axes_dims_rope=[16, 24, 24],
+            theta=10000,
+        ),
+        attention=AttentionConfig(backend="VANILLA"),
+        torch_compile=TorchCompileConfig(enable=False),
+    )
+    model = FluxTransformer2DModel(config).to("cuda", dtype=torch.bfloat16).eval()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            if parameter.ndim >= 2:
+                scale = 0.02 / max(1.0, parameter.shape[1] ** 0.5)
+                parameter.uniform_(-scale, scale)
+            else:
+                parameter.uniform_(-0.01, 0.01)
+
+    inputs = _get_flux_transformer_inputs(model)
+    inputs["timestep"] = torch.tensor([0.5], device="cuda", dtype=torch.bfloat16)
+    if not guidance_embeds:
+        inputs["guidance"] = None
+
+    with (
+        torch.no_grad(),
+        mock.patch.object(
+            model.context_embedder, "forward", wraps=model.context_embedder.forward
+        ) as context_embedder,
+        mock.patch.object(model.pos_embed, "forward", wraps=model.pos_embed.forward) as pos_embed,
+        mock.patch.object(
+            model.time_text_embed,
+            "embed_conditions",
+            wraps=model.time_text_embed.embed_conditions,
+        ) as embed_conditions,
+    ):
+        expected = model.forward(**inputs)["sample"].clone()
+        assert expected.shape == inputs["hidden_states"].shape
+        assert torch.isfinite(expected).all()
+        assert context_embedder.call_count == 1
+        assert pos_embed.call_count == 1
+        assert embed_conditions.call_count == 1
+
+        cached = model.forward(**inputs)["sample"]
+        torch.testing.assert_close(cached, expected, rtol=0, atol=0)
+        assert context_embedder.call_count == 1
+        assert pos_embed.call_count == 1
+        assert embed_conditions.call_count == 1
+
+        original_encoder = inputs["encoder_hidden_states"]
+        inputs["encoder_hidden_states"] = original_encoder.clone()
+        assert inputs["encoder_hidden_states"] is not original_encoder
+        torch.testing.assert_close(
+            inputs["encoder_hidden_states"], original_encoder, rtol=0, atol=0
+        )
+        recomputed = model.forward(**inputs)["sample"]
+        torch.testing.assert_close(recomputed, expected, rtol=0, atol=0)
+        assert context_embedder.call_count == 2
+        assert pos_embed.call_count == 2
+        assert embed_conditions.call_count == 2
+
+        with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            for expected_calls in (3, 4):
+                captured = model.forward(**inputs)["sample"]
+                torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+                assert context_embedder.call_count == expected_calls
+                assert pos_embed.call_count == expected_calls
+                assert embed_conditions.call_count == expected_calls
 
 
 # =============================================================================
