@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Decode attention with locality domains on matches it with them off (Rubin only).
+"""Decode attention with locality domains and persistent FP8 MLA work tiles.
 
 The same requests, cached K/V and query run through ``TrtllmAttention`` twice: once on an ordinary
 KV cache with one kernel over the batch, once on a localized KV cache where each locality domain's
@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from kv_cache_utils import fill_kv_cache_logical
+from utils.util import getSMVersion
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends import TrtllmAttention
@@ -46,7 +47,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-pytestmark = pytest.mark.skipif(
+_requires_locality_domains = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_locality_domain_enabled(),
     reason="needs a GPU with locality domains (Rubin)",
 )
@@ -295,6 +296,7 @@ def _mla_output(*, batch: int, cached, localized: bool, num_heads: int = 64) -> 
         manager.shutdown()
 
 
+@_requires_locality_domains
 @pytest.mark.parametrize("batch,cached", [(8, 1000), (64, 4096)])
 def test_gqa_decode_matches_with_locality_domains(batch, cached):
     off = _gqa_output(batch=batch, cached=cached, localized=False)
@@ -304,14 +306,130 @@ def test_gqa_decode_matches_with_locality_domains(batch, cached):
 
 
 # At 64 x 16k each domain's kernel sizes its KV split for half the SMs, unlike the single full-device kernel.
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or getSMVersion() not in (100, 103, 107),
+    reason="PrimsTS attention kernels require SM100, SM103, or SM107",
+)
 @pytest.mark.parametrize("batch,cached", [(8, 1000), (64, 16384)])
-def test_mla_decode_matches_with_locality_domains(batch, cached):
+def test_mla_decode_matches_with_locality_domains(batch, cached, monkeypatch):
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode.kernel.throughput_2cta.kernel import (
+        MlaDecodeTs,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode.kernel.throughput_2cta.tasks import (
+        common as mla_tasks,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode.launch import (
+        MLADecodeCompileSpec,
+        compile_mla_decode,
+        mla_kernel_compile_signature,
+    )
+
+    kernel_batch, heads = 3, 128
+    page_size, kv_length = 32, 384
+    pages_per_request = kv_length // page_size
+    scale = 576**-0.5
+    kernel = MlaDecodeTs(
+        max_active_clusters=1,
+        page_size=page_size,
+        is_persistent=True,
+        static_split_kv=1,
+        split_kv_capacity=1,
+        qkv_dtype="e4m3",
+        out_dtype="bf16",
+        num_heads=heads,
+        seq_len_q=1,
+        batch_size=kernel_batch,
+    )
+    cfg = kernel.make_config()
+    assert cfg.is_persistent
+    assert cfg.use_fp8_dual_softmax_schedule
+    assert cfg.num_softmax_groups == 2
+    assert kernel_batch >= 2 * cfg.max_active_clusters
+
+    generator = torch.Generator(device="cuda").manual_seed(1729)
+    query = torch.randn(kernel_batch, 1, heads, 576, device="cuda", generator=generator).to(
+        torch.float8_e4m3fn
+    )
+    cache = torch.randn(
+        kernel_batch * pages_per_request, page_size, 576, device="cuda", generator=generator
+    ).to(torch.float8_e4m3fn)
+    block_tables = torch.arange(
+        kernel_batch * pages_per_request, device="cuda", dtype=torch.int32
+    ).view(kernel_batch, pages_per_request)
+    lengths = torch.full((kernel_batch,), kv_length, device="cuda", dtype=torch.int32)
+    output = torch.empty(kernel_batch, 1, heads, 512, device="cuda", dtype=torch.bfloat16)
+
+    spec = MLADecodeCompileSpec(
+        device_index=torch.cuda.current_device(),
+        kernel_signature=mla_kernel_compile_signature(kernel),
+        num_qo_heads=heads,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        page_size=page_size,
+        q_dtype_key="float8_e4m3fn",
+        out_dtype_key="bfloat16",
+        max_q_len=1,
+        packed_query=False,
+        has_kernel_workspace=False,
+        split_kv=1,
+        kernel=kernel,
+        write_final_lse=False,
+    )
+    end_work_tile = mla_tasks.MlaInterleavedTask.end_work_tile
+    tile_hooks = []
+
+    def record_end_work_tile(self, skip, work_tile):
+        tile_hooks.append(True)
+        return end_work_tile(self, skip, work_tile)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mla_tasks.MlaInterleavedTask, "end_work_tile", record_end_work_tile)
+        compiled = compile_mla_decode(spec)
+    assert tile_hooks
+
+    logical_cache = cache.float().view(kernel_batch, kv_length, 576)
+    scores = torch.matmul(query[:, 0].float(), logical_cache.transpose(1, 2)) * scale
+    expected = torch.matmul(scores.softmax(dim=-1), logical_cache[..., :512]).unsqueeze(1)
+    assert expected.dtype == torch.float32
+
+    # Match the dimension-first views and positional ABI in launch_mla_decode.
+    q_latent = query[..., :512].permute(2, 3, 1, 0)
+    q_rope = query[..., 512:].permute(2, 3, 1, 0)
+    c_latent = cache[..., :512].permute(1, 2, 0)
+    c_rope = cache[..., 512:].permute(1, 2, 0)
+    for _ in range(8):
+        output.fill_(float("nan"))
+        compiled(
+            q_latent,
+            q_rope,
+            c_latent,
+            c_rope,
+            block_tables.transpose(0, 1),
+            output.permute(2, 3, 1, 0),
+            None,
+            None,
+            1,
+            lengths,
+            None,
+            None,
+            scale,
+            1.0,
+            None,
+            1,
+            0,
+        )
+        assert torch.isfinite(output).all()
+        torch.testing.assert_close(output.float(), expected, atol=2e-2, rtol=2e-2)
+
+    if not is_locality_domain_enabled():
+        return
     off = _mla_output(batch=batch, cached=cached, localized=False)
     on = _mla_output(batch=batch, cached=cached, localized=True)
     assert torch.isfinite(on).all()
     torch.testing.assert_close(on, off, atol=2e-2, rtol=2e-2)
 
 
+@_requires_locality_domains
 def test_cute_dsl_mla_decode_with_unequal_domain_lengths(monkeypatch):
     # CuTe DSL MLA caches its split-KV plan on the metadata. Domain 0 holds short
     # contexts and domain 1 long ones, so their plans differ; with one shared plan
